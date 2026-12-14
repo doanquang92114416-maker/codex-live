@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101114">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Codex Live">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="format-detection" content="telephone=no">
+  <title>Codex Live</title>
+  <link rel="icon" href="/logo.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/mobile.css">
+  <script src="/markdown.js" defer></script>
+  <script src="/app.js" defer></script>
+  <script src="/compose.js" defer></script>
+</head>
+<body>
+  <div id="loading"><img src="/logo.svg" width="54" height="54" alt="">正在连接电脑…</div>
+  <section id="login" hidden>
+    <div class="login-wrap">
+      <div class="wordmark"><img src="/logo.svg" width="35" height="35" alt="">Codex <b>Live</b></div>
+      <img class="hero" src="/phone.svg" width="184" height="150" alt="">
+      <h1>连接电脑</h1>
+      <p>在电脑端点击「连接手机」，<br>输入显示的 6 位配对码。</p>
+      <form id="pair-form">
+        <input type="text" id="pin" aria-label="6 位配对码" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" maxlength="6" pattern="[0-9]{6}" required>
+        <div role="alert" id="pin-error"></div>
+        <button class="primary" type="submit">连接工作台</button>
+      </form>
+      <button class="text-button install-link" data-do="install"><i data-i="share"></i>添加到主屏幕</button>
+    </div>
+  </section>
+  <div id="shell" hidden>
+    <div class="scrim" data-do="closeNav"></div>
+    <aside id="nav" aria-label="任务导航">
+      <div class="nav-top">
+        <div class="wordmark"><img src="/logo.svg" width="32" height="32" alt="">Codex <b>Live</b></div>
+        <button class="icon-btn" data-do="closeNav" title="收起侧栏" aria-label="收起侧栏"><i data-i="panel"></i></button>
+      </div>
+      <button data-do="create" class="create"><i data-i="edit"></i>新建任务</button>
+      <label class="search"><i data-i="search"></i><input type="search" id="search" placeholder="搜索任务或工作区" aria-label="搜索任务"><kbd>Ctrl K</kbd></label>
+      <label class="project-filter"><i data-i="folder"></i><select id="scope" aria-label="筛选工作区"><option value="">全部工作区</option></select><i data-i="right"></i></label>
+      <nav id="filters" aria-label="筛选任务">
+        <button data-filter="all" class="selected"><i data-i="layers"></i>全部<span></span></button>
+        <button data-filter="running"><i data-i="activity"></i>运行中<span></span></button>
+        <button data-filter="stars"><i data-i="star"></i>收藏<span></span></button>
+        <button data-filter="archive"><i data-i="folder"></i>归档<span></span></button>
+      </nav>
+      <section id="tasks" aria-label="任务列表"></section>
+      <div class="nav-foot">
+        <button class="connect" data-do="pair">
+          <span id="invite">连接手机</span><small id="invite-note">扫码实时查看任务</small>
+          <img src="/phone.svg" width="122" height="100" alt="">
+          <span class="round-link"><i data-i="arrow"></i></span>
+        </button>
+        <button class="settings" data-do="settings"><i data-i="settings"></i>设置<span class="device"><i data-i="desktop"></i><span id="device-name">电脑端</span></span></button>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <button id="open-nav" class="icon-btn" data-do="openNav" title="任务列表" aria-label="任务列表"><i data-i="menu"></i></button>
+        <div class="crumb"><i data-i="folder"></i><span id="workspace"></span><i data-i="right"></i></div>
+        <h1 id="title">任务详情</h1>
+        <div class="actions">
+          <button id="online" data-do="sync" title="查看同步状态"><span class="dot"></span><span id="connection">实时同步</span></button>
+          <span class="divider"></span>
+          <button id="star" class="icon-btn" data-do="star" title="收藏任务" aria-label="收藏任务"><i data-i="star"></i></button>
+          <button id="new" class="icon-btn" data-do="create" title="新建任务" aria-label="新建任务"><i data-i="edit"></i></button>
+          <button class="icon-btn" data-do="settings" title="阅读设置" aria-label="阅读设置"><i data-i="more"></i></button>
+        </div>
+      </header>
+      <div class="offline" hidden id="offline" role="status">连接中断，当前显示上次同步的内容 <button data-do="retry">重新连接</button></div>
+      <section id="scroll" aria-label="任务对话" tabindex="0">
+        <div id="stream"></div>
+        <div id="live-output" hidden></div>
+        <div id="pending-message" hidden role="status"></div>
+        <div id="welcome" hidden>
+          <span class="eyebrow">CODEX <span>/</span> LIVE</span>
+          <h2>从哪里开始？</h2>
+          <label class="destination"><i data-i="folder"></i><span id="destination-name">选择工作区</span><i data-i="right"></i><select id="destination" aria-label="新任务工作区"></select></label>
+        </div>
+      </section>
+      <footer id="footer">
+        <button id="jump" data-do="jump" hidden><i data-i="down"></i><span>回到最新</span></button>
+        <div id="notice" hidden role="status"></div>
+        <div class="status-bar">
+          <span class="pulse" aria-hidden="true"><b></b><b></b><b></b><b></b><b></b></span>
+          <div class="status-info">
+            <div><strong id="state"></strong><time id="elapsed"></time></div>
+            <span id="model"></span>
+          </div>
+          <button type="button" id="delivery" data-do="delivery" hidden></button>
+          <button type="button" id="interrupt" data-do="interrupt" hidden aria-label="停止本轮"><span></span></button>
+          <button data-do="follow" id="follow" role="switch" aria-checked="true">自动跟随 <span class="switch"></span></button>
+        </div>
+        <form id="composer" hidden>
+          <input type="file" id="photo-files" multiple accept="image/*,.heic,.heif" hidden>
+          <input type="file" id="photo-camera" accept="image/*" capture="environment" hidden>
+          <div id="draft-images" aria-label="待发送图片" hidden></div>
+          <div id="choice-hint" role="status" hidden></div>
+          <textarea id="prompt" rows="1" maxlength="32000" aria-label="发送给 Codex" placeholder="继续对话…" enterkeyhint="enter"></textarea>
+          <div class="composer-tools">
+            <button type="button" id="attach" data-do="attach" aria-label="添加图片" title="添加图片"><i data-i="plus"></i></button>
+            <button type="button" id="where" data-do="where"><i data-i="folder"></i><span id="target-name"></span></button>
+            <button type="button" id="model-choice" data-do="models" aria-label="模型与推理强度" hidden>
+              <span id="model-label"></span><span id="effort-label"></span><i data-i="right"></i>
+            </button>
+            <button type="button" class="mode-switch" id="fast" data-do="fast" aria-pressed="false" aria-label="Fast 加速" hidden><i data-i="bolt"></i><span>Fast</span></button>
+            <button type="button" class="mode-switch" id="persistent" data-do="persistent" aria-pressed="false" aria-label="持续模式" hidden><i data-i="infinity"></i><span>持续</span></button>
+            <button type="submit" id="send" aria-label="发送" disabled><i data-i="up"></i></button>
+          </div>
+        </form>
+      </footer>
+    </main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-head"><h2 id="dialog-title"></h2><button class="icon-btn" data-do="close" aria-label="关闭"><i data-i="close"></i></button></div>
+    <div id="dialog-body"></div>
+  </dialog>
+  <dialog id="viewer" aria-label="图片预览">
+    <div class="viewer-bar">
+      <span id="viewer-count"></span>
+      <button data-do="closePhoto" class="icon-btn" aria-label="关闭图片"><i data-i="close"></i></button>
+    </div>
+    <div id="photo-stage"></div>
+    <div class="viewer-nav">
+      <button data-do="prevPhoto" class="icon-btn" aria-label="上一张"><i data-i="right"></i></button>
+      <button data-do="zoomPhoto" id="zoom-photo">放大</button>
+      <button data-do="nextPhoto" class="icon-btn" aria-label="下一张"><i data-i="right"></i></button>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <noscript>请先在浏览器里开启 JavaScript。</noscript>
+</body>
+</html>

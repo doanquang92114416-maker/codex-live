@@ -1,0 +1,4 @@
+node_modules/
+test-results/
+*.log
+desktop-threads.local.json

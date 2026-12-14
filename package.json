@@ -1,0 +1,24 @@
+{
+  "name": "codex-live-view",
+  "version": "2.2.0",
+  "description": "Codex Live · iPhone 实时任务工作台",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/server.test.js tests/live.test.js tests/media.test.js tests/uploads.test.js",
+    "test:native": "node tests/native-composer.js",
+    "test:ui": "node tests/browser.js && node tests/phone.js && node tests/composer.js"
+  },
+  "devDependencies": {
+    "jsqr": "^1.4.0",
+    "markdown-it": "^14.3.3",
+    "playwright": "1.65.2",
+    "pngjs": "^7.0.0"
+  },
+  "optionalDependencies": {
+    "sharp": "^0.35.6"
+  }
+}
