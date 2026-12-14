@@ -2,3 +2,11 @@ node_modules/
 test-results/
 *.log
 desktop-threads.local.json
+dist/
+*.exe
+*.zip
+*.pem
+*.cer
+*.key
+state-v3.json
+lan-https-v3.json

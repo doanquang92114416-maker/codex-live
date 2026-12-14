@@ -5,6 +5,9 @@ const {webkit}=require('playwright');
 const {sample}=require('./live-fixture');
 const {openServer}=require('../server');
 const {setTimeout:pause}=require('node:timers/promises');
+// Use the source bytes: the Windows WebKit test runner can lose access to long
+// host paths between a native file chooser and a subsequent Blob URL decode.
+const upload=name=>({name,buffer:fs.readFileSync('assets/'+name),mimeType:name.endsWith('.png')?'image/png':'image/jpeg'});
 
 (async()=>{
   fs.mkdirSync('test-results',{recursive:true});
@@ -42,7 +45,7 @@ const {setTimeout:pause}=require('node:timers/promises');
     await capture('photo-menu');
     const chooser=page.waitForEvent('filechooser');
     await tap('[data-do=chooseImages]');
-    await (await chooser).setFiles(['assets/night.jpg','assets/icon-192.png']);
+    await (await chooser).setFiles([upload('night.jpg'),upload('icon-192.png')]);
     await waitPhotos(2);
     assert.ok(await page.locator('#send').isEnabled());
     await tap('[data-do=draftPhoto]');
@@ -100,7 +103,7 @@ const {setTimeout:pause}=require('node:timers/promises');
     await tap('#fast');
     await tap('#model-choice');await page.selectOption('#efforts','xhigh');await tap('[data-do=pickModel]');
     await page.waitForSelector('#choice-hint');
-    await page.setInputFiles('#photo-camera','assets/icon-192.png');await waitPhotos(1);
+    await page.setInputFiles('#photo-camera',upload('icon-192.png'));await waitPhotos(1);
     await size(390,360);await size(390,844);
     await capture('composer-running');
     await tap('#send');
@@ -122,7 +125,7 @@ const {setTimeout:pause}=require('node:timers/promises');
     assert.equal(events.find(e=>e.method==='thread/queue/add').p.input[0].type,'image');
     writerClients[0].finish();
     await page.waitForSelector('#interrupt',{state:'hidden'});
-    await page.setInputFiles('#photo-files','assets/icon-192.png');await waitPhotos(1);
+    await page.setInputFiles('#photo-files',upload('icon-192.png'));await waitPhotos(1);
     await tap('#send');await page.waitForSelector('#interrupt');
     const continued=events.filter(e=>e.method==='turn/start').at(-1).p;
     assert.equal(continued.effort,'xhigh');

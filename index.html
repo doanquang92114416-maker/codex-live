@@ -16,7 +16,10 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/mobile.css">
   <script src="/markdown.js" defer></script>
+  <script src="/drafts.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/delivery.js" defer></script>
+  <script src="/notifications.js" defer></script>
   <script src="/compose.js" defer></script>
 </head>
 <body>
@@ -103,6 +106,11 @@
           <input type="file" id="photo-camera" accept="image/*" capture="environment" hidden>
           <div id="draft-images" aria-label="待发送图片" hidden></div>
           <div id="choice-hint" role="status" hidden></div>
+          <div id="receipt-note" role="status" hidden>
+            <span></span>
+            <button type="button" data-do="checkReceipt">核对回执</button>
+            <button type="button" data-do="detachReceipt">编辑</button>
+          </div>
           <textarea id="prompt" rows="1" maxlength="32000" aria-label="发送给 Codex" placeholder="继续对话…" enterkeyhint="enter"></textarea>
           <div class="composer-tools">
             <button type="button" id="attach" data-do="attach" aria-label="添加图片" title="添加图片"><i data-i="plus"></i></button>

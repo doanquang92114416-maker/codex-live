@@ -1,4 +1,5 @@
 const http = require('node:http');
+const https = require('node:https');
 const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -7,6 +8,10 @@ const { execFile } = require('node:child_process');
 const QRCode = require('./vendor/QRCode');
 const { LiveStore } = require('./live');
 const { limits,parseSubmission } = require('./uploads');
+const {State,stateDir,day}=require('./state');
+const {LocalHttps}=require('./lan-https');
+const {Alerts}=require('./alerts');
+const version=require('./package.json').version;
 
 const token = () => randomBytes(24).toString('base64url');
 const privateIp = ip => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip);
@@ -43,6 +48,8 @@ const files = {
   '/':'index.html', '/index.html':'index.html', '/style.css':'style.css', '/app.js':'app.js',
   '/markdown.js':'vendor/markdown-it.min.js', '/manifest.webmanifest':'manifest.webmanifest',
   '/night.jpg':'assets/night.jpg','/mobile.css':'mobile.css','/compose.js':'compose.js',
+  '/drafts.js':'drafts.js','/delivery.js':'delivery.js',
+  '/notifications.js':'notifications.js','/sw.js':'sw.js',
   '/logo.svg':'assets/logo.svg', '/phone.svg':'assets/phone.svg',
   '/apple-touch-icon.png':'assets/icon-180.png', '/icon-192.png':'assets/icon-192.png',
   '/icon-512.png':'assets/icon-512.png', '/favicon.ico':'assets/icon-192.png'
@@ -51,10 +58,11 @@ const mime = {html:'text/html; charset=utf-8',css:'text/css; charset=utf-8',js:'
   jpg:'image/jpeg',png:'image/png',svg:'image/svg+xml',webmanifest:'application/manifest+json'};
 
 async function openServer({ workspace=process.env.CODEX_LIVE_WORKSPACE || __dirname, port=47831, interfaces=addresses(),
-  store=new LiveStore({workspace}),replace=false }={}) {
-  const sent=new Map(), feeds=new Set();
+  store=new LiveStore({workspace}),replace=false,storage='',securePort=port?port+1:0,pushSender }={}) {
+  const feeds=new Set();
   let uploading=0;
-  const sessions = new Map(), attempts = new Map(), pending = new Set();
+  const attempts = new Map(), pending = new Set();
+  let state,lan,alerts;
   const networks = [], servers = [];
   let pin, secret, revision = 0, pairUntil=0;
   const epoch = token().slice(0,10);
@@ -70,9 +78,8 @@ async function openServer({ workspace=process.env.CODEX_LIVE_WORKSPACE || __dirn
   }
   const rotate = () => {
     pairUntil=0;
-    sessions.clear(); attempts.clear(); notify();
+    state.forget(); attempts.clear(); notify();
   };
-  rotate();
   store.on('change',notify);
   try{await store.start();}catch(e){store.close();throw e;}
   store.on('stream',(id,event)=>{
@@ -83,16 +90,16 @@ async function openServer({ workspace=process.env.CODEX_LIVE_WORKSPACE || __dirn
     }
   });
   function allowed(key) {
-    if (sessions.get(key) > Date.now()) return true;
-    sessions.delete(key);
-    return false;
+    return !!state.device(key);
   }
 
   async function handle(req,res) {
     const ip = req.socket.remoteAddress;
     const dest = req.socket.localAddress;
-    const local = ip === '127.0.0.1' && dest === '127.0.0.1';
+    const secure=!!req.socket.encrypted;
+    const local = !secure && ip === '127.0.0.1' && dest === '127.0.0.1';
     const host = req.headers.host;
+    const origin=(secure?'https://':'http://')+host;
     const json = (status,data={}) => {
       res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});
       res.end(JSON.stringify(data));
@@ -104,31 +111,82 @@ async function openServer({ workspace=process.env.CODEX_LIVE_WORKSPACE || __dirn
     res.setHeader('Permissions-Policy','camera=(), microphone=(), geolocation=(), display-capture=()');
     res.setHeader('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     if (!local && !(privateIp(dest) && privateIp(ip)) && !(tailIp(dest) && tailIp(ip))) return json(403);
-    if (host !== dest+':'+port && !(local && host==='localhost:'+port)) return json(403);
-    if ((req.headers.origin && req.headers.origin !== 'http://'+host) || req.headers['sec-fetch-site']==='cross-site' && req.url.startsWith('/api/')) return json(403);
-    const url = new URL(req.url,'http://'+host);
+    const expected=dest+(req.socket.localPort===(secure?443:80)?'':':'+req.socket.localPort);
+    if(host!==expected&&!(local&&host==='localhost:'+port))return json(403);
+    if((req.headers.origin&&req.headers.origin!==origin)||req.headers['sec-fetch-site']==='cross-site'&&req.url.startsWith('/api/'))return json(403);
+    const url = new URL(req.url,origin);
     const route = url.pathname, params = url.searchParams;
     const get = req.method==='GET';
+    if(get&&route==='/codex-live-ca.cer'&&lan?.details&&(local||privateIp(dest))){
+      res.setHeader('Content-Type','application/x-x509-ca-cert');
+      res.setHeader('Content-Disposition','attachment; filename="Codex-Live-CA.cer"');
+      return res.end(lan.details.der);
+    }
     if (get && Object.hasOwn(files,route)) {
       const file = files[route];
       res.setHeader('Content-Type',mime[file.split('.').pop()]);
       return res.end(fs.readFileSync(path.join(__dirname,file)));
     }
-    const session = /(?:^|;\s*)codex_view=([a-zA-Z0-9_-]+)/.exec(req.headers.cookie || '')?.[1];
+    const name=secure?'__Host-codex_live':'codex_view';
+    const session=new RegExp('(?:^|;\\s*)'+name+'=([a-zA-Z0-9_-]+)').exec(req.headers.cookie||'')?.[1];
+    const existing=state.device(session);
+    const device=existing?.secure===secure?existing:null;
+    if(existing&&!device)return json(401);
+    const sender=local?'desktop':device?.id;
+    const draftScope=state.install+'-'+sender;
+    function cookie(value,seconds){
+      res.setHeader('Set-Cookie',name+'='+value+'; HttpOnly; SameSite=Strict; Path=/; Max-Age='+seconds+(secure?'; Secure':''));
+    }
+    if(get&&route==='/api/health'&&local)return json(200,{name:'Codex Live',version,pid:process.pid,busy:!!(uploading||state.active.size||store.locks?.size||[...store.writers?.values()||[]].some(w=>w.turnId))});
+    if(get&&route==='/api/receipt'){
+      if(!sender)return json(401);
+      const id=params.get('id');
+      if(!id||!/^[a-z0-9_-]{12,80}$/i.test(id))return json(400);
+      return json(200,state.status(sender,id));
+    }
+    if(get&&route==='/api/notifications'){
+      if(!sender)return json(401);
+      return json(200,{...alerts.status(device),secure,publicKey:secure?alerts.publicKey():'',history:alerts.history});
+    }
     if (req.method==='POST') {
       const multipart=route==='/api/send'&&/^multipart\/form-data;\s*boundary=/i.test(req.headers['content-type']||'');
-      if (req.headers.origin!=='http://'+host || (!multipart&&req.headers['content-type']!=='application/json')) return json(403);
+      if (req.headers.origin!==origin || (!multipart&&req.headers['content-type']!=='application/json')) return json(403);
+      if(route==='/api/https'&&local){
+        try{return json(200,await lan.start());}
+        catch(e){return json(503,{message:e.code==='MODULE_NOT_FOUND'?'缺少 HTTPS 组件。请运行 npm ci --omit=dev 或使用免安装版。':'无法开启 HTTPS，请检查本机网络和数据目录。'});}
+      }
+      if(route==='/api/revoke'&&local){
+        const {id}=await parseSubmission(req,false);
+        if(typeof id!=='string'||!/^[\w-]{24}$/.test(id))return json(400);
+        state.forget(id);notify();return json(200);
+      }
+      if(route==='/api/device'){
+        if(!device||!secure)return json(403);
+        const {action,...body}=await parseSubmission(req,false);
+        if(!allowed(session))return json(401);
+        if(action==='trust'&&typeof body.enabled==='boolean'){
+          device.trusted=body.enabled;device.expires=Date.now()+(body.enabled?30:1)*day;
+          state.save();cookie(session,body.enabled?2592000:86400);
+        }else if(action==='subscribe'){
+          if(!alerts.configure(device,body))return json(400,{message:'订阅格式或推送服务暂不受支持。'});
+        }else if(action==='unsubscribe'){
+          delete device.subscription;device.pushIssue='';state.save();
+        }else if(action==='test'){
+          if(!await alerts.test(device))return json(503,{message:device.pushIssue||'请先开启推送，或稍后重试。'});
+        }else return json(400);
+        notify();return json(200,alerts.status(device));
+      }
       if (route==='/api/reset' && local) { rotate(); return json(200); }
       if (route==='/api/stop' && local) {
-        if(uploading||store.locks?.size||Array.from(store.writers?.values()||[]).some(w=>w.turnId)){
+        if(uploading||state.active.size||store.locks?.size||Array.from(store.writers?.values()||[]).some(w=>w.turnId)){
           return json(409,{message:'仍有图片在上传或手机任务正在运行，请稍后再停止。'});
         }
         res.once('finish',()=>setTimeout(close,100));
         return json(200);
       }
       if (route==='/api/logout') {
-        sessions.delete(session);
-        res.setHeader('Set-Cookie','codex_view=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+        if(device)state.forget(device.id);
+        cookie('',0);
         notify();
         return json(200);
       }
@@ -145,15 +203,7 @@ async function openServer({ workspace=process.env.CODEX_LIVE_WORKSPACE || __dirn
             return json(200);
           }
           if(typeof body.requestId!=='string'||!/^[a-z0-9_-]{12,80}$/i.test(body.requestId))return json(400);
-          const sender=local?'desktop':session;
-          const key=sender+':'+body.requestId;
-          if(!sent.has(key)){
-            for(const [k,v] of sent)if(Date.now()-v.at>600000)sent.delete(k);
-            const recent=[...sent.values()].filter(v=>v.sender===sender&&Date.now()-v.at<60000);
-            if(recent.length>=30||store.writers?.size>=10)return json(429,{message:'发送过于频繁，请稍后再试。'});
-            sent.set(key,{sender,at:Date.now(),result:store.send(body)});
-          }
-          return json(200,await sent.get(key).result);
+          return json(200,await state.send(sender,body,store));
         }catch(e){
           return json(e.public?e.status:502,{message:e.public?e.message:'发送未确认，请检查任务记录。'});
         }finally{if(multipart)uploading--;}
@@ -174,22 +224,28 @@ async function openServer({ workspace=process.env.CODEX_LIVE_WORKSPACE || __dirn
         return json(401);
       }
       attempts.delete(ip);
-      for (const k of sessions.keys()) allowed(k);
-      if (sessions.size>=24) sessions.delete(sessions.keys().next().value);
+      if(device)state.forget(device.id);
       const ticket = token();
-      sessions.set(ticket, Date.now()+86400000);
-      res.setHeader('Set-Cookie','codex_view='+ticket+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400');
+      const ua=req.headers['user-agent']||'';
+      const label=/iPhone/i.test(ua)?'iPhone':/iPad/i.test(ua)?'iPad':/Android/i.test(ua)?'Android':/Windows/i.test(ua)?'Windows':'浏览器';
+      try{state.pair(ticket,secure,label);}catch(e){return json(e.status||500,{message:e.public?e.message:''});}
+      cookie(ticket,86400);
       return json(200);
     }
     if (!get) return json(405);
     if (route==='/api/pairing') {
       if (!local) return json(403);
       if(Date.now()+15000>=pairUntil)refreshCode();
-      for (const k of sessions.keys()) allowed(k);
-      return json(200,{pin, ttl:pairUntil-Date.now(), paired:sessions.size, links:networks.map(({name,ip})=>{
+      const devices=[...state.devices.values()].filter(d=>d.expires>Date.now()).map(({id,label,created,expires,trusted,secure})=>({id,label,created,expires,trusted:!!trusted,secure}));
+      const links=networks.map(({name,ip})=>{
         const href = 'http://'+ip+':'+port+'/';
-        return {name,href,qr:qr(href+'#pair='+secret)};
-      })});
+        return {name,href,qr:qr(href+'#pair='+secret),ip};
+      });
+      if(lan)for(const {ip} of lan.running){
+        const href='https://'+ip+(lan.port===443?'':':'+lan.port)+'/';
+        links.push({name:'HTTPS',secure:true,href,ip,qr:qr(href+'#pair='+secret),certificate:qr('http://'+ip+':'+port+'/codex-live-ca.cer')});
+      }
+      return json(200,{pin,ttl:pairUntil-Date.now(),paired:devices.length,devices,links,https:lan?.info()});
     }
     const media=/^\/api\/media\/([a-zA-Z0-9_-]{43})$/.exec(route);
     if (!media&&route!=='/api/sync'&&route!=='/api/stream') return json(404);
@@ -254,7 +310,8 @@ async function openServer({ workspace=process.env.CODEX_LIVE_WORKSPACE || __dirn
         Number.isInteger(since)&&since>0 && since<=view.items.length &&
         view.items[since-1]?.id===params.get('anchor') && !older;
       const page=same?{...view,items:view.items.slice(since),append:true}:view;
-      return json(200,{local,revision:epoch+revision,workspace,id,catalog,live:true,
+      return json(200,{local,revision:epoch+revision,workspace,id,catalog,live:true,draftScope,version,
+        alert:alerts?.history[0]||null,secure,pushActive:!!device?.subscription,
         ...(all?{list,spaces:store.projects(),models:store.models,defaults:store.defaults,uploadLimits:limits}:{updates:list.filter(t=>t.id===id||t.state==='running'||t.at>=Number(params.get('asof')||0)-2000)}),
         ...page,now:Date.now(),unavailable:!!store.unavailable});
     }
@@ -265,18 +322,20 @@ async function openServer({ workspace=process.env.CODEX_LIVE_WORKSPACE || __dirn
       items:task?.items.slice(offset) || [],now:Date.now()});
   }
 
-  async function listen(ip) {
-    const server = http.createServer((req,res)=>handle(req,res).catch(e=>{
+  async function listen(ip,options,listenPort=port) {
+    const handler=(req,res)=>handle(req,res).catch(e=>{
       console.error('请求失败',e.code || e.name);
-      if (!res.headersSent) res.writeHead(500);
+      if (!res.headersSent) res.writeHead(e.public?e.status:500);
       res.end();
-    }));
+    });
+    const server=options?https.createServer(options,handler):http.createServer(handler);
     await new Promise((resolve,reject)=>{
       server.once('error',reject);
-      server.listen(port,ip,()=>{ server.off('error',reject); resolve(); });
+      server.listen(listenPort,ip,()=>{ server.off('error',reject); resolve(); });
     });
-    port = server.address().port;
+    if(!options)port = server.address().port;
     servers.push(server);
+    return server;
   }
   if(replace&&port){
     const origin='http://127.0.0.1:'+port;
@@ -295,17 +354,22 @@ async function openServer({ workspace=process.env.CODEX_LIVE_WORKSPACE || __dirn
       }
     }
   }
-  try { await listen('127.0.0.1'); } catch(e) { store.close(); throw e; }
+  try { state=new State(storage);await listen('127.0.0.1');state.save(); } catch(e) { close(); throw e; }
   for (const network of interfaces) {
     try { await listen(network.ip); networks.push(network); }
     catch(e) { console.warn(network.name+' 接口不可用',e.code); }
   }
+  alerts=new Alerts(store,state,notify,pushSender);
+  lan=new LocalHttps(storage,networks.filter(n=>privateIp(n.ip)),securePort,listen);
+  await lan.restore();
   function close() {
+    if(lan)lan.closed=true;
+    alerts?.close();
     store.close();
     for (const server of servers) { server.close(); server.closeAllConnections(); }
     for (const resolve of [...pending]) resolve();
   }
-  return {port,networks,store,close};
+  return {port,networks,store,state,lan,alerts,close};
 }
 
 module.exports = { openServer };
@@ -316,7 +380,7 @@ if (require.main === module) {
     if (process.argv.includes('--open') && process.platform==='win32')
       execFile('rundll32.exe',['url.dll,FileProtocolHandler',url],{windowsHide:true});
   }
-  openServer({port,replace:process.argv.includes('--replace')}).then(app=>{
+  openServer({port,securePort:Number(process.env.CODEX_LIVE_HTTPS_PORT||port+1),storage:stateDir(port),replace:process.argv.includes('--replace')}).then(app=>{
     const list=app.store.list();
     console.log('Codex Live  '+url+'\n在电脑页面点「连接手机」扫码配对。保持此窗口开启，按 Ctrl+C 停止。');
     console.log('工作区',app.store.projects().length,'未归档任务',list.filter(t=>!t.archived).length,'归档',list.filter(t=>t.archived).length);

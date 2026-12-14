@@ -66,7 +66,7 @@ class Codex extends EventEmitter {
       else p.resolve(r.result);
     });
     this.ready=this.request('initialize',{
-      clientInfo:{name:'codex_live',title:'Codex Live',version:'2.2.0'},
+      clientInfo:{name:'codex_live',title:'Codex Live',version:require('./package.json').version},
       capabilities:{experimentalApi:true,optOutNotificationMethods:[
         'item/reasoning/textDelta','item/commandExecution/outputDelta','item/fileChange/outputDelta'
       ]}

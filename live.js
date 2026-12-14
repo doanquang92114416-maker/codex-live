@@ -447,6 +447,7 @@ class LiveStore extends EventEmitter {
       this.broadcast(t,{reset:[]});
     });
     client.on('restricted',()=>{
+      t.attention=Date.now();
       t.notice='当前步骤需要桌面权限或交互，手机端未自动授权。请在电脑上处理。';
       this.changed(t);
     });
@@ -525,7 +526,7 @@ class LiveStore extends EventEmitter {
     const queue=async()=>{
       if(overrides)throw error('电脑正在执行，模型设置无法随排队消息提交。请等当前轮结束。');
       const q=await this.rpc.call('thread/queue/add',{threadId:t.id,input,clientUserMessageId:requestId});
-      if(!q?.queuedSubmission?.id)throw error('暂未确认排队结果，请检查电脑端。');
+      if(!q?.queuedSubmission?.id)throw error('暂未确认排队结果，请检查电脑端。',504);
       t.queuedAt=Date.now();
       t.notice='已写入 Codex 队列，等待当前执行端处理。';
       this.changed(t);
@@ -579,7 +580,7 @@ class LiveStore extends EventEmitter {
         return {id:t.id,delivery:'steered'};
       }
       const {turn}=await w.client.call('turn/start',{...params,...settings});
-      if(!turn?.id)throw error('未确认接收，请检查任务记录。');
+      if(!turn?.id)throw error('未确认接收，请检查任务记录。',504);
       if(model)t.model=model;
       if(effort)t.effort=effort;
       if(speed)t.fast=speed==='fast';

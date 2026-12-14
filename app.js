@@ -78,7 +78,7 @@ function renderText(text) {
 }
 function saved(key,def) { try { return JSON.parse(localStorage.getItem('live-'+key))??def; } catch { return def; } }
 function save(key,val) { try { localStorage.setItem('live-'+key,JSON.stringify(val)); } catch {} }
-const prefs = {theme:'auto',size:'normal',times:true,expand:true,details:true,follow:true,...saved('prefs',{})};
+const prefs = {theme:'auto',size:'normal',times:true,expand:true,details:true,follow:true,keepDrafts:true,...saved('prefs',{})};
 const favorites = new Set(saved('stars',[]));
 const data = {id:'', list:[], spaces:[], items:[], offset:0, local:false, workspace:'',revision:''};
 let scope='',shown=60,composingNew=false,spaceChoice='', switching=false;
@@ -97,6 +97,8 @@ const states = {running:'运行中',done:'已完成',stopped:'已中断',error:'
 let filter='all', search='', delayId, controller, reconnects=0, previous='', focusTask='', pinned=true;
 let newItems=0, disconnected=false, timeDelta=0, toastTimer, lastPaired, network=0;
 let pairCode = new URLSearchParams(location.hash.slice(1)).get('pair');
+const requestedTask=new URLSearchParams(location.hash.slice(1)).get('task');
+if(requestedTask&&/^[\w-]{1,100}$/.test(requestedTask))data.id=requestedTask;
 let pairOnStart = location.hash==='#connect', loadMore=false, stopped=false;
 if (location.hash) history.replaceState({},'',location.pathname);
 function toast(msg) {
@@ -195,13 +197,16 @@ function toolGroup(rows,key) {
   return '<details class="tools" data-key="'+key+'"'+(open?' open':'')+'><summary>'+icon(first.kind)+'<span class="op-label">'+esc(title)+'</span>'+note+icon('right','chev')+'</summary>'+
     '<div class="ops">'+details+'</div></details>';
 }
-function streamBlocks() {
+// Cap the DOM independently of the history fetched for review. Adjacent windows
+// overlap so a visible message can remain at the same point while scrolling.
+const historyWindow={lo:0,hi:0,first:'',task:'',size:130,step:64};
+function streamBlocks(lo=0,hi=data.items.length) {
   const blocks=[];
   let flow=null,date='',lastKind='';
   const items=data.items;
   const add=(key,html)=>(flow||blocks).push({key,html});
-  if(data.offset)add('older','<button class="load" data-do="older">查看更早的记录</button>');
-  for(let i=0;i<items.length;i++) {
+  if(lo||data.offset)add('older','<button class="load" data-do="older">查看更早的记录</button>');
+  for(let i=lo;i<hi;i++) {
     const r=items[i], key='item-'+esc(r.id||data.offset+i);
     const at='<time class="stamp">'+time(r.at)+'</time>';
     if(day(r.at)!==date) {
@@ -210,7 +215,7 @@ function streamBlocks() {
     }
     if(r.kind==='thinking'){
       let elapsed=r.took;
-      while(items[i+1]?.kind==='thinking')elapsed+=items[++i].took;
+      while(i+1<hi&&items[i+1]?.kind==='thinking')elapsed+=items[++i].took;
       if(elapsed>=1000&&prefs.details){
         add(key,'<div class="thinking-time">'+icon('clock')+'思考用时 '+took(elapsed)+'</div>');
       }
@@ -236,7 +241,7 @@ function streamBlocks() {
           '<time class="stamp">'+exactTime(r.at)+(r.took?' · '+took(r.took):'')+'</time></summary>'+renderText(r.text)+'</details>');
       } else {
         const rows=[r];
-        while(items[i+1]?.kind===r.kind&&day(items[i+1].at)===date){
+        while(i+1<hi&&items[i+1]?.kind===r.kind&&day(items[i+1].at)===date){
           const next=items[i+1];
           if(r.images?.length||next.images?.length){
             if(r.kind!=='image'||r.text!==next.text||!r.images?.length||!next.images?.length)break;
@@ -249,7 +254,10 @@ function streamBlocks() {
     }
     lastKind=r.kind;
   }
-  if(selected()?.state==='running' && lastKind!=='answer') {
+  if(hi<items.length){
+    flow=null;
+    add('newer','<button class="load" data-do="newer">继续向下阅读</button>');
+  }else if(selected()?.state==='running' && lastKind!=='answer') {
     add('working','<div class="working"><span></span><span></span><span></span>正在处理</div>');
   }
   if(!blocks.length)add('empty','<div class="empty">'+icon('activity')+'<h2>等待新任务</h2><p>在电脑的这个工作区开始 Codex 任务，进度会自动显示在这里。</p></div>');
@@ -321,6 +329,12 @@ function updateBlocks(parent,blocks,force){
   }
   for(const node of old.values())node.remove();
 }
+function latest(){
+  if(!composingNew&&historyWindow.task===data.id&&historyWindow.hi<data.items.length){
+    pinned=true;drawStream(false,'latest');
+  }
+  bottom();
+}
 function bottom() {
   scrollBox.scrollTop=scrollBox.scrollHeight;
   pinned=true;
@@ -328,31 +342,106 @@ function bottom() {
   $('jump').hidden=true;
 }
 function jumpLabel() {
-  $('jump').hidden=scrollBox.scrollHeight-scrollBox.scrollTop-scrollBox.clientHeight<75 && !newItems;
+  $('jump').hidden=historyWindow.hi>=data.items.length&&scrollBox.scrollHeight-scrollBox.scrollTop-scrollBox.clientHeight<75 && !newItems;
   $('jump').lastElementChild.textContent=newItems?newItems+' 条新记录':'回到最新';
 }
+let priorTop=0,historyFrame=0;
 scrollBox.addEventListener('scroll',()=>{
-  pinned=scrollBox.scrollHeight-scrollBox.scrollTop-scrollBox.clientHeight<45;
+  const gap=scrollBox.scrollHeight-scrollBox.scrollTop-scrollBox.clientHeight;
+  pinned=gap<45&&historyWindow.hi>=data.items.length;
   if (pinned) newItems=0;
   jumpLabel();
+  const top=scrollBox.scrollTop;
+  const shift=top<priorTop&&top<140&&historyWindow.lo?'earlier':
+    top>priorTop&&gap<140&&historyWindow.hi<data.items.length?'later':'';
+  priorTop=top;
+  if(shift&&!historyFrame&&!switching&&!composingNew){
+    const id=data.id;
+    historyFrame=requestAnimationFrame(()=>{
+      historyFrame=0;
+      if(!composingNew&&id===data.id&&!switching)drawStream(false,shift);
+    });
+  }
 },{passive:true});
-function drawStream(force=false) {
+function readingAnchor(){
+  const top=scrollBox.getBoundingClientRect().top;
+  for(const node of $('stream').querySelectorAll('.question,.flow>*,.turn-end')){
+    const rect=node.getBoundingClientRect();
+    if(rect.bottom>top+10&&blockInfo.has(node))return {key:blockInfo.get(node).key,y:rect.top};
+  }
+}
+function restoreAnchor(a){
+  if(!a)return false;
+  for(const node of $('stream').querySelectorAll('.question,.flow>*,.turn-end')){
+    if(blockInfo.get(node)?.key!==a.key)continue;
+    scrollBox.scrollTop+=node.getBoundingClientRect().top-a.y;
+    return true;
+  }
+  return false;
+}
+const readPlaces=new Map();
+function rememberReading(){
+  if(!focusTask||focusTask!==data.id||switching||composingNew||!data.draftScope)return;
+  const anchor=pinned?null:readingAnchor();
+  if(anchor){
+    readPlaces.set(data.id,{...anchor,id:data.id,scope:data.draftScope,
+      last:data.items.at(-1)?.id,first:data.items[historyWindow.lo]?.id,at:Date.now()});
+    if(readPlaces.size>32)readPlaces.delete(readPlaces.keys().next().value);
+  }else readPlaces.delete(data.id);
+  try{
+    if(anchor)sessionStorage.setItem('live-position',JSON.stringify(readPlaces.get(data.id)));
+    else sessionStorage.removeItem('live-position');
+  }catch{}
+}
+function savedReading(){
+  if(!data.draftScope||requestedTask===data.id)return;
+  let saved=readPlaces.get(data.id);
+  try{saved||=JSON.parse(sessionStorage.getItem('live-position'));}catch{}
+  if(saved?.scope===data.draftScope&&saved.id===data.id&&Date.now()-saved.at<86400000)return saved;
+}
+addEventListener('pagehide',rememberReading);
+function drawStream(force=false,shift='') {
   const task=selected();
   const changed=focusTask!==data.id;
   const sig=[data.id,task?.version,data.offset].join(':');
-  if (!force && !changed && sig===previous) return;
+  if (!shift&&!force && !changed && sig===previous) return;
   const oldHeight=scrollBox.scrollHeight, oldTop=scrollBox.scrollTop;
   const loadingOlder=!changed && (loadingHistory||data.offset<Number(previous.split(':')[2]));
-  const track=changed || (pinned && prefs.follow && !loadingOlder);
+  const place=changed&&savedReading();
+  const first=place?data.items.findIndex(i=>i.id===place.first):-1;
+  const restoring=first>=0;
+  const track=!restoring&&(changed||shift==='latest'||(!shift&&pinned&&prefs.follow&&!loadingOlder));
+  const w=historyWindow,total=data.items.length;
+  const anchor=restoring?place:!track&&(loadingOlder||shift||w.first!==data.items[w.lo]?.id)?readingAnchor():null;
+  if(changed||w.task!==data.id||shift==='latest'){
+    w.lo=restoring?first:Math.max(0,total-w.size);w.task=data.id;
+    if(restoring){
+      pinned=false;
+      const prior=data.items.findIndex(i=>i.id===place.last);
+      if(prior>=0)newItems=Math.max(0,total-prior-1);
+    }
+  }else{
+    if(w.first&&w.first!==data.items[w.lo]?.id){
+      const start=data.items.findIndex(r=>r.id===w.first);
+      w.lo=start<0?Math.max(0,total-w.size):start;
+    }
+    if(shift==='earlier'||loadingHistory===true)w.lo=Math.max(0,w.lo-w.step);
+    else if(shift==='later')w.lo=Math.max(0,Math.min(total-w.size,w.lo+w.step));
+    else if(track&&total-w.lo>w.size+20)w.lo=Math.max(0,total-w.size);
+  }
+  w.hi=Math.min(total,w.lo+w.size+20);
+  w.first=data.items[w.lo]?.id;
+  $('shell').classList.toggle('history-window',w.hi<total);
   if(changed)$('stream').replaceChildren();
-  updateBlocks($('stream'),streamBlocks(),force);
+  updateBlocks($('stream'),streamBlocks(w.lo,w.hi),force);
   previous=sig;
   focusTask=data.id;
   if (track) bottom();
   else {
-    scrollBox.scrollTop=oldTop+(loadingOlder?scrollBox.scrollHeight-oldHeight:0);
+    if(!restoreAnchor(anchor))scrollBox.scrollTop=restoring||shift==='later'?0:oldTop+(loadingOlder||shift==='earlier'?scrollBox.scrollHeight-oldHeight:0);
     jumpLabel();
   }
+  priorTop=scrollBox.scrollTop;
 }
 function clock() {
   const t=selected();
@@ -408,6 +497,10 @@ function login(message='') {
   $('stream').replaceChildren();
   $('tasks').replaceChildren();
   clearSession();rendered.clear();
+  if(data.draftScope)notebook.reset();
+  readPlaces.clear();
+  try{sessionStorage.removeItem('live-position');}catch{}
+  data.draftScope='';data.id=requestedTask||'';
   data.items=[];data.list=[];data.spaces=[];previous=focusTask=data.revision='';
   data.catalog=null;drawList.last=null;
   document.title='Codex Live';
@@ -432,7 +525,8 @@ async function sync(immediate=false) {
   const timer=setTimeout(()=>run.abort(),35000);
   let delay=10;
   try {
-    const q=new URLSearchParams({id:data.id,wait:immediate?'':data.revision});
+    const returnKey=!data.revision&&notebook.last();
+    const q=new URLSearchParams({id:data.id||(returnKey&&!returnKey.startsWith('new:')?returnKey:''),wait:immediate?'':data.revision});
     if(data.catalog){
       q.set('catalog',data.catalog);
       q.set('asof',data.now);
@@ -462,10 +556,20 @@ async function sync(immediate=false) {
       if (before && next.id===focusTask && (!prefs.follow || !pinned)) {
         newItems+=Math.max(0,(next.list.find(t=>t.id===before.id)?.count||0)-before.count);
       }
+      const first=!data.draftScope;
       Object.assign(data,next);
+      if(next.draftScope){
+        notebook.bind(next.draftScope);
+        const last=first&&notebook.last();
+        if(!requestedTask&&last&&last.startsWith('new:')&&notebook.read(last)&&data.spaces.some(s=>s.exists&&'new:'+s.id===last)){
+          composingNew=true;spaceChoice=last.slice(4);
+        }
+      }
       loadingHistory=loadMore;loadMore=false;switching=false;
       timeDelta=data.now-Date.now();
       render();
+      if(data.live)onAlerts(first);
+      if(!sending&&writing?.attempt&&!writing.restoring)checkReceipt(writing);
       loadingHistory=false;
     }
   } catch {
@@ -483,7 +587,7 @@ addEventListener('online',resume);
 addEventListener('offline',()=>online(false));
 addEventListener('pageshow',e=>{if(e.persisted)resume();});
 document.addEventListener('visibilitychange',()=>{
-  if (document.hidden) { clearTimeout(delayId);controller?.abort(); }
+  if (document.hidden) { rememberReading();clearTimeout(delayId);controller?.abort(); }
   else resume();
 });
 async function copy(text) {
@@ -509,23 +613,28 @@ function install() {
 }
 function pairingDialog() {
   const {pin,links,paired}=lastPaired;
-  if(!links.length) return dialog('连接手机','<p>未找到局域网地址。请连接 Wi-Fi 或 Tailscale 后重启服务。</p>');
+  if(!links.length) return dialog('连接手机','<p>未找到局域网地址。请连接 Wi-Fi 或网线后重启服务。</p>');
+  if(!links[network])network=0;
   const link=links[network] || links[0];
   dialog('连接手机','<div class="pairing">'+
     (links.length>1?'<div class="segments">'+links.map((n,i)=>'<button data-net="'+i+'" class="'+(link===n?'on':'')+'">'+esc(n.name)+'</button>').join('')+'</div>':'')+
-    '<p>'+(link.name==='Tailscale'?'手机连接同一 Tailscale 网络后扫码':'手机连接同一可信 Wi-Fi 后，用相机扫码')+'</p>'+
+    '<p>'+(link.secure?'信任本机证书后，用 Safari 扫码配对':link.name==='Tailscale'?'手机连接同一 Tailscale 网络后扫码':'请用连接到可信网络的手机扫码')+'</p>'+
     '<img class="qr" width="205" height="205" src="'+link.qr+'" alt="手机配对二维码">'+
     '<button data-do="copyUrl" class="text-button">'+esc(link.href)+icon('copy')+'</button>'+
     '<div class="pin-row">手动配对码 <strong>'+pin.slice(0,3)+' '+pin.slice(3)+'</strong></div>'+
-    '<p class="hint">配对设备可查看所有工作区并发送任务。配对码每 5 分钟刷新，仅供本人使用。'+(link.name==='Tailscale'?'':'仅限可信网络，局域网使用 HTTP 明文传输。')+'</p>'+
+    '<p class="hint">配对码每 5 分钟刷新，已配对设备可以查看和发起任务。'+(link.secure?'添加到主屏幕后可开启锁屏提醒。':'仅限可信网络，当前地址使用 HTTP 明文传输。')+'</p>'+
+    (lastPaired.https?.available?'<button class="row row-link" data-do="tlsGuide">'+(link.secure?'查看证书与安装步骤':'配置 HTTPS 和锁屏通知')+icon('right')+'</button>':'')+
+    (paired?'<button class="row row-link" data-do="devices">管理配对设备 · '+paired+icon('right')+'</button>':'')+
     '<div class="pair-foot"><button data-do="install">'+icon('share')+'主屏幕指南</button><button data-do="reset">'+icon('refresh')+'重置配对'+(paired?' ('+paired+')':'')+'</button></div></div>');
 }
-async function showPairing() {
+async function showPairing(preferSecure=false) {
   if(!data.local) return install();
   try {
     const r=await fetch('/api/pairing',{cache:'no-store'});
     if(!r.ok) throw new Error();
-    lastPaired=await r.json(); pairingDialog();
+    lastPaired=await r.json();
+    if(preferSecure===true)network=Math.max(0,lastPaired.links.findIndex(l=>l.secure));
+    pairingDialog();
     clearTimeout(showPairing.timer);
     showPairing.timer=setTimeout(()=>{if($('dialog').open&&document.querySelector('.qr'))showPairing();},lastPaired.ttl||300000);
   } catch { toast('获取配对信息失败，请检查电脑连接'); }
@@ -541,6 +650,8 @@ function settings() {
   dialog('阅读设置',(data.live&&!composingNew&&selected()?'<button class="row row-link" data-do="review"><span>任务回顾 · 摘要与图片</span>'+icon('right')+'</button>':'')+
     setting('外观','theme',{auto:'自动',light:'浅色',dark:'深色'})+setting('正文大小','size',{small:'小',normal:'标准',large:'大'})+
     toggle('显示消息时间','times')+toggle('默认展开思考摘要','expand')+toggle('默认展开执行详情','details')+
+    toggle('在此设备上保留草稿 7 天','keepDrafts')+
+    (data.live?'<button class="row row-link" data-do="notifications"><span>通知与活动</span><b>'+(data.pushActive?'已开启':'')+icon('right')+'</b></button>':'')+
     '<button class="row row-link" data-do="pair">'+(data.local?'连接手机':'添加到主屏幕')+icon('right')+'</button>'+
     '<button class="row row-link" data-do="sync">同步状态'+icon('right')+'</button>'+
     (!data.local?'<button class="exit" data-do="logout">断开这台设备</button>':''));
@@ -586,6 +697,12 @@ $('dialog').addEventListener('click',e=>{
 function review(tab='summary'){
   const summaries=data.items.filter(i=>i.kind==='summary').reverse();
   const photos=new Map();
+  for(const item of data.items){
+    for(const p of item.images||[])if(localPhoto(p.src)&&!p.src.endsWith('/missing'))photos.set(p.src,p.alt);
+    if(item.text?.includes('/api/media/')){
+      for(const m of item.text.matchAll(/!\[([^\]\n]*)\]\((\/api\/media\/[a-zA-Z0-9_-]{43})\)/g))photos.set(m[2],m[1]);
+    }
+  }
   for(const img of $('stream').querySelectorAll('.photo img'))photos.set(img.dataset.src,img.alt);
   const tabs='<div class="segments review-tabs">'+
     '<button class="'+(tab==='summary'?'on':'')+'" data-do="review">思考摘要 '+summaries.length+'</button>'+
@@ -692,7 +809,7 @@ const actions={
   openPhoto,zoomPhoto,closePhoto:()=>viewer.close(),
   prevPhoto:()=>showPhoto(currentPhoto-1),nextPhoto:()=>showPhoto(currentPhoto+1),
   close:()=>$('dialog').close(),closeNav,openNav,install,settings,pair:showPairing,sync:info,
-  jump:bottom, retry:()=>{$('dialog').close();sync(true);},
+  jump:latest, retry:()=>{$('dialog').close();sync(true);},
   star:()=>{
     if(!data.id)return;
     if(favorites.has(data.id)) favorites.delete(data.id);
@@ -700,10 +817,11 @@ const actions={
     save('stars',[...favorites]);drawList();
     toast(favorites.has(data.id)?'已收藏任务':'已取消收藏');
   },
-  follow:()=>{prefs.follow=!prefs.follow;preferences();if(prefs.follow)bottom();},
+  follow:()=>{prefs.follow=!prefs.follow;preferences();if(prefs.follow)latest();},
   copyCode:b=>copy(b.closest('.code').querySelector('code').textContent),
   copyUrl:()=>copy(lastPaired.links[network].href),
-  older:()=>{loadMore=true;sync(true);},
+  older:()=>{if(historyWindow.lo)return drawStream(false,'earlier');loadMore=true;sync(true);},
+  newer:()=>drawStream(false,'later'),
   stop:()=>dialog('停止看板服务','<p>所有查看设备将断开，需要重新运行「启动任务看板.cmd」才能再次连接。电脑端的 Codex 任务会继续运行。</p><button class="primary" data-do="confirmStop">确认停止看板</button>'),
   confirmStop:async()=>{
     try {
@@ -719,7 +837,7 @@ const actions={
       $('loading').textContent='看板已停止。双击「启动任务看板.cmd」可重新启动。';
     }catch{toast('停止服务失败');}
   },
-  logout:async()=>{try { await post('logout');login(); }catch {toast('未能断开连接');}},
+  logout:async()=>{try { await post('logout');releasePush();login(); }catch {toast('未能断开连接');}},
   reset:()=>dialog('重置配对','<p>已配对的设备将断开，二维码和配对码也会更换。</p><button class="primary" data-do="confirmReset">重置并断开设备</button>'),
   confirmReset:async()=>{
     try { if(!(await post('reset')).ok) throw new Error(); await showPairing(); }catch{toast('重置失败');}
@@ -739,6 +857,10 @@ document.addEventListener('click',e=>{
   else if(d.setting || d.toggle) {
     if(d.setting)prefs[d.setting]=d.value;
     if(d.toggle)prefs[d.toggle]=!prefs[d.toggle];
+    if(d.toggle==='keepDrafts'){
+      if(!prefs.keepDrafts)notebook.forget();
+      else{for(const draft of drafts.values())notebook.write(draft,true);notebook.view(activeKey);}
+    }
     preferences();
     if(d.toggle==='expand'||d.toggle==='details')drawStream(true);
     if(pinned)bottom();

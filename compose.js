@@ -46,6 +46,7 @@ function displaySettings(running){
 }
 function applyChoice(settings){
   writing.settings=settings;
+  notebook.write(writing);
   updateComposer();
 }
 function releasePhoto(file){
@@ -100,10 +101,19 @@ async function preparePhoto(photo,limits){
     photo.file=blob;
     photo.url=URL.createObjectURL(blob);
   }
+  // iOS can release the file picker backing store as soon as its input is cleared.
+  // Hold a detached copy of the final (bounded) image for both preview and upload.
+  if(photo.file instanceof File){
+    const bytes=await photo.file.arrayBuffer();
+    if(photo.removed)return;
+    URL.revokeObjectURL(photo.url);
+    photo.file=new Blob([bytes],{type:photo.file.type});
+    photo.url=URL.createObjectURL(photo.file);
+  }
   photo.ready=true;
 }
 async function addPhotos(files){
-  if(sending||!writing||composer.hidden)return;
+  if(sending||!writing||writing.restoring||writing.attempt||composer.hidden)return;
   const draft=writing,limits=data.uploadLimits||fallbackLimits;
   const free=limits.count-draft.files.length;
   if(files.length>free)toast('每条消息最多添加 '+limits.count+' 张图片。');
@@ -129,14 +139,16 @@ async function addPhotos(files){
       releasePhoto(photo);
       draft.files=draft.files.filter(item=>item!==photo);
     }
+    if(photo===batch.at(-1))notebook.write(draft,true);
     if(draft===writing){
       paintAttachments();updateComposer();
       $('draft-images').scrollLeft=$('draft-images').scrollWidth;
     }
   }
 }
-for(const id of ['photo-files','photo-camera'])$(id).addEventListener('change',e=>{
-  const files=[...e.target.files];e.target.value='';addPhotos(files);
+for(const id of ['photo-files','photo-camera'])$(id).addEventListener('change',async e=>{
+  const field=e.target;
+  try{await addPhotos([...field.files]);}finally{field.value='';}
 });
 input.addEventListener('paste',e=>{
   const photos=[...(e.clipboardData?.files||[])].filter(f=>f.type.startsWith('image/'));
@@ -169,22 +181,25 @@ function fitInput(){
 function sendState(){
   const files=writing?.files||[];
   const model=!composingNew&&selected()?.state==='running'?data.models?.find(m=>m.id===selected().model):currentSettings().model;
-  $('send').disabled=disconnected||switching||sending||(!input.value.trim()&&!files.length)||
+  $('send').disabled=disconnected||switching||sending||!!writing?.restoring||!!writing?.missing||!!writing?.attempt&&writing.attempt.state!=='missing'||(!input.value.trim()&&!files.length)||
     files.some(f=>!f.ready)||!!(files.length&&model?.images===false)||!!data.unavailable||
     (composingNew?!data.spaces.some(s=>s.id===spaceChoice&&s.exists):!selected()||!!selected().archived);
 }
 function useDraft(key){
   if(activeKey===key)return;
-  if(writing)writing.text=input.value;
+  if(writing&&!writing.sending)writing.text=input.value;
   activeKey=key;
-  if(!drafts.has(key))drafts.set(key,{files:[],text:'',settings:{}});
+  if(!drafts.has(key))drafts.set(key,notebook.open(key));
   writing=drafts.get(key);
-  input.value=writing.text;
+  notebook.view(key);
+  input.value=writing.sending?'':writing.text;
   paintAttachments();
   queued=false;fitInput();
 }
 input.addEventListener('input',()=>{
-  if(writing)writing.text=input.value;
+  if(writing&&!writing.sending&&!writing.attempt){
+    writing.text=input.value;notebook.write(writing);
+  }
   sendState();
   cancelAnimationFrame(resizeFrame);
   const stick=pinned&&prefs.follow;
@@ -297,6 +312,7 @@ function updateComposer(){
     $('target-name').textContent=space;
     $('where').title=draft?'切换工作区':'查看此工作区的任务';
     displaySettings(running);
+    showReceipt(writing);
     $('delivery').disabled=!steerable;
     $('delivery').textContent=steerable&&!queued?'即时追加⌄':steerable?'排队⌄':'排队追加';
     input.placeholder=writing.files.length?'添加说明，也可以直接发送图片':draft?'描述你想完成的任务…':running?steerable&&!queued?'追加指令…':'添加下一条指令…':'继续对话…';
@@ -321,8 +337,8 @@ function updateComposer(){
 }
 function switchTask(id){
   if(!id)return;
-  if(data.id===id&&!composingNew){bottom();return;}
-  listenTo('');
+  if(data.id===id&&!composingNew){latest();return;}
+  rememberReading();listenTo('');
   composingNew=false;
   data.id=id;
   switching=true;
@@ -364,9 +380,10 @@ Object.assign(actions,{
   takePhoto(){ $('dialog').close();$('photo-camera').click(); },
   pickWorkspace(){ $('dialog').close();actions.where(); },
   removePhoto(b){
-    if(!writing)return;
+    if(!writing||writing.attempt||writing.sending)return;
     const [removed]=writing.files.splice(Number(b.closest('.draft-photo').dataset.index),1);
     if(removed)releasePhoto(removed);
+    notebook.write(writing,true);
     paintAttachments();updateComposer();
   },
   draftPhoto(b){
@@ -447,6 +464,7 @@ Object.assign(actions,{
   moreTasks(){shown+=60;drawList();},
   create(){
     if(!data.live||switching)return;
+    rememberReading();
     if(narrow.matches)closeNav();
     const s=data.spaces.find(s=>s.exists&&s.id===(scope||selected()?.space))||data.spaces.find(s=>s.exists);
     if(!s)return toast('没有可用工作区，请先在电脑上打开项目。');
@@ -493,50 +511,7 @@ function submitMessage(payload,files){
     xhr.send(form);
   });
 }
-composer.addEventListener('submit',async e=>{
-  e.preventDefault();
-  const text=input.value.trim();
-  if(!writing||(!text&&!writing.files.length)||$('send').disabled||sending)return;
-  const task=selected();
-  const id=composingNew?'':data.id;
-  const space=composingNew?spaceChoice:task.space;
-  const mode=composingNew?'new':task.state==='running'?(queued||!task.steerable?'queue':'append'):'continue';
-  const key=activeKey,requestId=requestKey(),draft=writing,files=draft.files;
-  const starting=mode==='new'||mode==='continue';
-  const payload={id,space,mode,text,requestId,...(starting?draft.settings:{})};
-  sending=true;input.value=draft.text='';draft.files=[];paintAttachments();
-  pending={id,text,requestId,count:files.length,status:'正在发送…',after:composingNew?0:data.items.length};
-  fitInput();updateComposer();bottom();
-  if(narrow.matches)input.blur();
-  try{
-    const r=await submitMessage(payload,files);
-    if(r.status===401){login('配对已失效，请重新连接');return;}
-    const result=await r.json();
-    if(!r.ok)throw new Error(result.message||'未能发送，请再试一次。');
-    if(pending){pending.id=result.id;pending.status=result.delivery==='queued'?'已排队，等待执行':'已送达';}
-    if(starting){draft.settings={};draft.beforePersistent=null;}
-    if(result.delivery==='queued')toast('已加入 Codex 队列');
-    if(result.delivery==='steered')toast('已追加到当前任务');
-    if(mode==='new'&&key===activeKey){
-      if(draft.text){
-        drafts.set(result.id,{...draft});draft.text='';
-      }
-      scope='';$('scope').value='';filter='all';search=$('search').value='';
-      switchTask(result.id);
-    }else if(key===activeKey)sync(true);
-  }catch(err){
-    pending=null;
-    if(drafts.get(key)===draft){
-      draft.text=[text,draft.text].filter(Boolean).join('\n');
-      draft.files=files;
-      if(activeKey===key){input.value=draft.text;paintAttachments();fitInput();}
-    }
-    toast(err instanceof TypeError?'发送未确认，请检查连接和任务记录。':err.message);
-  }finally{
-    if(drafts.get(key)!==draft||draft.files!==files)files.forEach(releasePhoto);
-    sending=false;sendState();if(!switching&&!$('shell').hidden)updateComposer();
-  }
-});
+composer.addEventListener('submit',sendDraft);
 
 function viewport(){
   $('shell').classList.toggle('short-view',narrow.matches&&(window.visualViewport?.height||innerHeight)<450);
